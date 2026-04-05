@@ -26,7 +26,10 @@ local widgets = {}
 
 -- Input widget handles
 local duration_input, unit_dropdown
-local ext_dropdown, ext_list
+local ext_list
+local ext_checkboxes = {}
+local ext_selected_state = {}  -- Tracks checked state across pages
+local ext_current_page = 1
 
 -- Shuffle state saved before warning screen destroys the widgets
 local saved_shuffle_method, saved_shuffle_seed
@@ -51,6 +54,19 @@ end
 
 function close()
     vlc.deactivate()
+end
+
+function trigger_menu(id)
+    -- Called on double-click - toggle checkbox state
+    for idx, checkbox in pairs(ext_checkboxes) do
+        if id == checkbox then
+            local current = checkbox:get_checked()
+            checkbox:set_checked(not current)
+            ext_selected_state[idx] = not current
+            dlg:update()
+            return
+        end
+    end
 end
 
 -- ─── Widget Management ────────────────────────────────────────────────────────
@@ -82,6 +98,18 @@ end
 
 function add_dropdown(col, row, hspan, vspan)
     local w = dlg:add_dropdown(col, row, hspan, vspan)
+    table.insert(widgets, w)
+    return w
+end
+
+function add_list(col, row, hspan, vspan)
+    local w = dlg:add_list(col, row, hspan, vspan)
+    table.insert(widgets, w)
+    return w
+end
+
+function add_check_box(text, state, col, row, hspan, vspan)
+    local w = dlg:add_check_box(text, state, col, row, hspan, vspan)
     table.insert(widgets, w)
     return w
 end
@@ -212,28 +240,167 @@ end
 
 -- ─── Extension Screen ─────────────────────────────────────────────────────────
 
-function show_extension_screen()
+function show_extension_screen(page)
     local exts = get_playlist_extensions()
     clear_screen()
-    add_label("<b>Remove by File Extension</b>",               1, 1, 4, 1)
-    add_label("",                                              1, 2, 4, 1)
+
     if #exts == 0 then
+        add_label("<b>Remove by File Extension</b>",           1, 1, 4, 1)
+        add_label("",                                          1, 2, 4, 1)
         add_label("No local file extensions found in playlist.", 1, 3, 4, 1)
         add_label("",                                          1, 4, 4, 1)
         add_button("← Back", show_main_menu,                   1, 5, 4, 1)
     else
-        add_label("Select an extension to remove:",            1, 3, 4, 1)
-        ext_dropdown = add_dropdown(                           1, 4, 4, 1)
-        ext_list = exts
-        for i, ext in ipairs(exts) do
-            ext_dropdown:add_value(ext.display, i)
+        -- Initialize state on first load
+        if not ext_list or #ext_list == 0 then
+            ext_list = exts
+            ext_selected_state = {}
+            ext_current_page = page or 1
+        else
+            ext_current_page = page or ext_current_page
         end
-        add_label("",                                          1, 5, 4, 1)
-        add_button("Remove",  run_remove_by_extension,         1, 6, 2, 1)
-        add_button("← Back",  show_main_menu,                  3, 6, 2, 1)
+
+        ext_checkboxes = {}
+
+        -- Calculate pagination
+        local items_per_page = 16  -- 8 rows x 2 columns
+        local total_pages = math.ceil(#ext_list / items_per_page)
+        if ext_current_page > total_pages then ext_current_page = total_pages end
+        if ext_current_page < 1 then ext_current_page = 1 end
+
+        local start_idx = (ext_current_page - 1) * items_per_page + 1
+        local end_idx = math.min(start_idx + items_per_page - 1, #ext_list)
+
+        -- Title
+        add_label("<b>Remove by File Extension</b>",           1, 1, 4, 1)
+        add_label("Page " .. ext_current_page .. " of " .. total_pages .. " (" .. #ext_list .. " extensions total)", 1, 2, 4, 1)
+        add_label("",                                          1, 3, 4, 1)
+
+        -- Create checkboxes in two columns
+        local row = 4
+        local max_rows_per_column = 8
+        local items_on_page = end_idx - start_idx + 1
+
+        for i = 0, items_on_page - 1 do
+            local ext_index = start_idx + i
+            local ext = ext_list[ext_index]
+
+            -- Determine column and row
+            local col = (i < max_rows_per_column) and 1 or 3
+            local row_offset = i % max_rows_per_column
+            local current_row = row + row_offset
+
+            -- Create checkbox with saved state
+            local is_checked = ext_selected_state[ext_index] or false
+            ext_checkboxes[ext_index] = add_check_box(ext.display, is_checked, col, current_row, 2, 1)
+        end
+
+        -- Navigation and action buttons
+        local button_row = row + max_rows_per_column + 1
+        add_label("", 1, button_row, 4, 1)
+        button_row = button_row + 1
+
+        -- Previous/Next buttons
+        if total_pages > 1 then
+            add_button("← Previous", function()
+                save_checkbox_state()
+                show_extension_screen(ext_current_page - 1)
+            end, 1, button_row, 1, 1)
+            add_button("Next →", function()
+                save_checkbox_state()
+                show_extension_screen(ext_current_page + 1)
+            end, 2, button_row, 1, 1)
+        end
+
+        add_button("Select All", select_all_on_page, 3, button_row, 1, 1)
+        add_button("Clear All", clear_all_on_page, 4, button_row, 1, 1)
+        button_row = button_row + 1
+
+        -- Action buttons
+        add_label("", 1, button_row, 4, 1)
+        button_row = button_row + 1
+        add_button("Remove Selected", run_remove_by_extension_paged, 1, button_row, 2, 1)
+        add_button("← Back to Menu", show_main_menu, 3, button_row, 2, 1)
     end
     dlg:update()
 end
+
+function save_checkbox_state()
+    -- Save current checkbox states before changing page
+    for idx, checkbox in pairs(ext_checkboxes) do
+        if checkbox then
+            ext_selected_state[idx] = checkbox:get_checked()
+        end
+    end
+end
+
+function select_all_on_page()
+    for _, checkbox in pairs(ext_checkboxes) do
+        if checkbox then
+            checkbox:set_checked(true)
+        end
+    end
+    save_checkbox_state()
+    dlg:update()
+end
+
+function clear_all_on_page()
+    for _, checkbox in pairs(ext_checkboxes) do
+        if checkbox then
+            checkbox:set_checked(false)
+        end
+    end
+    save_checkbox_state()
+    dlg:update()
+end
+
+function run_remove_by_extension_paged()
+    -- Save current page state first
+    save_checkbox_state()
+
+    -- Collect all selected extensions across all pages
+    local selected_indices = {}
+    for idx, is_checked in pairs(ext_selected_state) do
+        if is_checked then
+            table.insert(selected_indices, idx)
+        end
+    end
+
+    if #selected_indices == 0 then
+        show_result("No extensions selected to remove.")
+        return
+    end
+
+    local was_playing = stop_playback_if_needed()
+    local total_count = 0
+    local ext_names = {}
+
+    -- Remove tracks for each selected extension
+    for _, idx in ipairs(selected_indices) do
+        local entry = ext_list[idx]
+        if entry then
+            local count = remove_by_extension(entry.raw)
+            total_count = total_count + count
+            table.insert(ext_names, entry.display)
+        end
+    end
+
+    -- Sort extension names for consistent display
+    table.sort(ext_names)
+
+    -- Reset state after removal
+    ext_list = {}
+    ext_selected_state = {}
+    ext_current_page = 1
+
+    local note = was_playing and " Playback was stopped." or ""
+    local ext_str = table.concat(ext_names, ", ")
+    show_result("Removed " .. total_count .. " track(s) with extension(s): "
+        .. ext_str .. "." .. note)
+end
+
+
+
 
 -- ─── Shuffle Screen ───────────────────────────────────────────────────────────
 
@@ -398,17 +565,40 @@ function run_remove_no_metadata()
 end
 
 function run_remove_by_extension()
-    local idx   = ext_dropdown:get_value()
-    local entry = ext_list and ext_list[idx]
-    if entry == nil then
-        show_result("No extension selected.")
+    -- Check which checkboxes are checked
+    local selected_indices = {}
+    for i, checkbox in ipairs(ext_checkboxes) do
+        if checkbox and checkbox:get_checked() then
+            table.insert(selected_indices, i)
+        end
+    end
+
+    if #selected_indices == 0 then
+        show_result("No extensions selected to remove.")
         return
     end
+
     local was_playing = stop_playback_if_needed()
-    local count = remove_by_extension(entry.raw)
+    local total_count = 0
+    local ext_names = {}
+
+    -- Remove tracks for each selected extension
+    for _, idx in ipairs(selected_indices) do
+        local entry = ext_list[idx]
+        if entry then
+            local count = remove_by_extension(entry.raw)
+            total_count = total_count + count
+            table.insert(ext_names, entry.display)
+        end
+    end
+
+    -- Sort extension names for consistent display
+    table.sort(ext_names)
+
     local note = was_playing and " Playback was stopped." or ""
-    show_result("Removed " .. count .. " track(s) with extension "
-        .. entry.display .. "." .. note)
+    local ext_str = table.concat(ext_names, ", ")
+    show_result("Removed " .. total_count .. " track(s) with extension(s): "
+        .. ext_str .. "." .. note)
 end
 
 function run_shuffle()
